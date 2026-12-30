@@ -13,10 +13,11 @@ C:\Models\
 ├── models.ini                  # Shared defaults ([*]) and per-model presets
 ├── README.md
 ├── .gitignore
-├── Gemma-3-1B-Q4_K_M.gguf      # (ignored)
-├── Qwen3-1.7B-Q4_K_M.gguf      # (ignored)
-├── Qwen3-4B-Q4_K_M.gguf        # (ignored)
-└── Qwen2.5-VL-3B\              # (ignored contents)
+├── Gemma-3-1B-Q4_K_M.gguf           # (ignored)
+├── Qwen3-1.7B-Q4_K_M.gguf           # (ignored)
+├── Qwen3-4B-Q4_K_M.gguf             # (ignored)
+├── nomic-embed-text-v1.5.Q8_0.gguf  # (ignored)
+└── Qwen2.5-VL-3B\                   # (ignored contents)
     ├── Qwen2.5-VL-3B-Q4_K_M.gguf
     └── mmproj-Qwen2.5-VL-3B-Q8_0.gguf
 ```
@@ -27,7 +28,7 @@ C:\Models\
 
 Shared defaults under `[*]`:
 - `ctx-size = 8192`, `fit = on`, `fit-target = 512`, `fit-ctx = 4096`
-- `flash-attn = on`, `cache-type-k = q8_0`, `cache-type-v = q8_0`
+- `flash-attn = auto`, `cache-type-k = q8_0`, `cache-type-v = q8_0`
 - `n-gpu-layers = auto`, `parallel = 1`
 
 Per-model overrides:
@@ -38,6 +39,7 @@ Per-model overrides:
 | `Qwen3-1.7B-Q4_K_M` | 1.19 GiB | 16384 | `# reasoning = off` (commented toggle) |
 | `Qwen2.5-VL-3B` | 1.80 + 0.79 GiB | 4096 | `mmproj-offload = false`, `image-max-tokens = 1024` |
 | `Qwen3-4B-Q4_K_M` | 2.33 GiB | 8192 | `fit-target = 320`, `# reasoning = off` (commented toggle) |
+| `nomic-embed-text-v1.5.Q8_0` | 0.14 GiB | 8192 | `embeddings = true`, `pooling = mean`, `n-gpu-layers = 99` |
 
 ## Prerequisites
 
@@ -90,15 +92,86 @@ chmod +x ./start-llama-router.sh
 
 ### Parameters
 
-| Parameter | Default | Description |
-| --- | --- | --- |
-| `-ModelDir` | `C:\Models` | Directory scanned for `.gguf` models |
-| `-PresetFile` | `C:\Models\models.ini` | INI preset file for router defaults and overrides |
-| `-Port` | `1111` | Listening port |
-| `-Context` | `0` | Explicit `-c` override (`0` uses preset value) |
-| `-Threads` | `6` | CPU threads (`-t`) |
-| `-IdleSeconds` | `300` | Seconds before unloading idle model from VRAM |
-| `-Lan` | off | Bind to `0.0.0.0` and display detected LAN IPv4 URLs |
+| PowerShell | Bash | Default | Description |
+| --- | --- | --- | --- |
+| `-ModelDir` | `--model-dir` | `C:\Models` / script dir | Directory scanned for `.gguf` models |
+| `-PresetFile` | `--preset-file` | `models.ini` | INI preset file for router defaults and overrides |
+| `-Port` | `--port` | `1111` | Listening port |
+| `-Context` | `--context` | `0` | Explicit `-c` override (`0` uses preset or `8192` fallback) |
+| `-Threads` | `--threads` | `6` | CPU threads (`-t`) |
+| `-ModelsMax` | `--models-max` | `1` | Max simultaneously loaded models |
+| `-IdleSeconds` | `--idle-seconds` | `300` | Seconds before unloading idle model from VRAM (`-1` disables) |
+| `-CacheRam` | `--cache-ram` | `2048` | RAM prompt cache in MiB per model |
+| `-FlashAttention` | `--flash-attention` | `auto` | Flash attention mode (`auto`, `on`, or `off`) when no preset |
+| `-FitTarget` | `--fit-target` | `512` | VRAM fit margin in MiB when no preset |
+| `-Lan` | `--lan` | off | Bind to `0.0.0.0` and display detected LAN IPv4 URLs |
+
+### Shell Alias (`llm-router`)
+
+Set up an `llm-router` command so you can launch the router from any directory.
+
+#### Windows (PowerShell)
+
+1. Open (or create) your PowerShell profile:
+   ```powershell
+   if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force }
+   notepad $PROFILE
+   ```
+2. Add the `llm-router` function (`@args` forwards any flags you pass):
+   ```powershell
+   function llm-router {
+       & "C:\Models\start-llama-router.ps1" @args
+   }
+   ```
+3. Reload your profile (or open a new terminal):
+   ```powershell
+   . $PROFILE
+   ```
+4. Run from anywhere:
+   ```powershell
+   llm-router
+   llm-router -Port 8080 -Lan
+   ```
+
+#### macOS (Zsh)
+
+1. Make the script executable (adjust `~/models` to your script path):
+   ```bash
+   chmod +x ~/models/start-llama-router.sh
+   ```
+2. Add the alias to `~/.zshrc` (use `~/.bash_profile` if using Bash):
+   ```bash
+   echo 'alias llm-router="~/models/start-llama-router.sh"' >> ~/.zshrc
+   ```
+3. Reload your shell config:
+   ```bash
+   source ~/.zshrc
+   ```
+4. Run from anywhere:
+   ```bash
+   llm-router
+   llm-router --port 8080 --lan
+   ```
+
+#### Linux (Bash / Zsh)
+
+1. Make the script executable (adjust `~/models` to your script path):
+   ```bash
+   chmod +x ~/models/start-llama-router.sh
+   ```
+2. Add the alias to `~/.bashrc` (or `~/.zshrc` if using Zsh):
+   ```bash
+   echo 'alias llm-router="~/models/start-llama-router.sh"' >> ~/.bashrc
+   ```
+3. Reload your shell config:
+   ```bash
+   source ~/.bashrc
+   ```
+4. Run from anywhere:
+   ```bash
+   llm-router
+   llm-router --port 8080 --lan
+   ```
 
 ### Endpoints
 
@@ -106,6 +179,7 @@ chmod +x ./start-llama-router.sh
 - **OpenAI-compatible API:** `http://127.0.0.1:1111/v1`
 - **Chat Completions:** `POST http://127.0.0.1:1111/v1/chat/completions`
 - **Models & resolved args:** `http://127.0.0.1:1111/models` (and `/v1/models`)
+- **Embeddings:** `POST http://127.0.0.1:1111/v1/embeddings`
 
 ## Notes
 
