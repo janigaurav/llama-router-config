@@ -11,7 +11,14 @@ param(
     [int]$CacheRam          = 2048,
     [ValidateSet("auto", "on", "off")]
     [string]$FlashAttention = "auto",
+    [string]$Device         = "",
     [int]$FitTarget         = 512,
+    [ValidateSet("none", "ngram-mod")]
+    [string]$SpecType       = "ngram-mod",
+    [int]$SpecNgramMatch    = 16,
+    [int]$SpecNgramMin      = 16,
+    [int]$SpecNgramMax      = 32,
+    [string]$ApiKey         = "",
     [switch]$Lan
 )
 
@@ -36,24 +43,47 @@ try {
 if (-not (Test-Path -LiteralPath $ModelDir -PathType Container)) {
     throw "Model directory not found: $ModelDir"
 }
+$ModelDir = (Resolve-Path -LiteralPath $ModelDir).Path
+if ($ModelDir.Length -gt 3) {
+    $ModelDir = $ModelDir.TrimEnd('\')
+}
+
+$Device = if ([string]::IsNullOrWhiteSpace($Device)) { "" } else { $Device.Trim() }
+$ApiKey = if ([string]::IsNullOrWhiteSpace($ApiKey)) { "" } else { $ApiKey.Trim() }
 
 if ($ModelsMax -lt 1) { throw "ModelsMax must be >= 1." }
 if ($Threads -lt 1) { throw "Threads must be >= 1." }
 if ($CacheRam -lt 0) { throw "CacheRam cannot be negative." }
 if ($Context -lt 0) { throw "Context cannot be negative." }
+if ($FitTarget -lt 0) { throw "FitTarget cannot be negative." }
 if ($IdleSeconds -eq 0 -or $IdleSeconds -lt -1) {
     throw "IdleSeconds must be -1 or greater than 0."
 }
 if ($Port -lt 1 -or $Port -gt 65535) {
     throw "Invalid port."
 }
+if ($SpecNgramMatch -lt 1) { throw "SpecNgramMatch must be >= 1." }
+if ($SpecNgramMin -lt 1) { throw "SpecNgramMin must be >= 1." }
+if ($SpecNgramMax -lt $SpecNgramMin) { throw "SpecNgramMax must be >= SpecNgramMin." }
 
-$Server = Get-Command llama-server -ErrorAction SilentlyContinue
+$Server = Get-Command llama-server -CommandType Application -ErrorAction SilentlyContinue
 if (-not $Server) {
     throw "llama-server not found. Check PATH."
 }
 
 $Executable = if ($Server.Source) { $Server.Source } else { $Server.Path }
+
+function Invoke-LlamaQuery {
+    param([string[]]$QueryArgs)
+
+    $PrevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Executable @QueryArgs 2>&1
+    } finally {
+        $ErrorActionPreference = $PrevPref
+    }
+}
 
 # ------------------------------------------------------------
 # 2. PORT CHECK
@@ -76,7 +106,7 @@ if ($PortInUse.Count -gt 0) {
 # 3. VERSION
 # ------------------------------------------------------------
 
-$VersionOutput = (& llama-server --version 2>&1 | Out-String)
+$VersionOutput = (Invoke-LlamaQuery @("--version") | Out-String)
 
 $Version = "Unknown"
 $Build = "Unknown"
@@ -113,6 +143,10 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
     }
 }
 
+if ($GpuInfo.Count -eq 0) {
+    $GpuInfo = @("Unavailable")
+}
+
 # ------------------------------------------------------------
 # 5. BACKEND / DEVICE DISCOVERY
 # ------------------------------------------------------------
@@ -120,7 +154,7 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
 $Backends = [System.Collections.Generic.List[string]]::new()
 $Devices = [System.Collections.Generic.List[string]]::new()
 
-$DeviceOutput = & llama-server --list-devices 2>&1
+$DeviceOutput = Invoke-LlamaQuery @("--list-devices")
 
 foreach ($Line in $DeviceOutput) {
 
@@ -154,7 +188,7 @@ $AllGguf = @(
 $Models = @(
     $AllGguf | Where-Object {
         $_.Name -notmatch 'mmproj' -and
-        $_.Name -notmatch '\d{5}-of-\d{5}'
+        ($_.Name -notmatch '\d{5}-of-\d{5}' -or $_.Name -match '00001-of-\d{5}')
     }
 )
 
@@ -165,6 +199,20 @@ $Mmprojs = @(
 )
 
 $HasPreset = Test-Path -LiteralPath $PresetFile -PathType Leaf
+if ($PSBoundParameters.ContainsKey('PresetFile') -and -not $HasPreset) {
+    throw "Preset file not found: $PresetFile"
+}
+if ($HasPreset) {
+    $PresetFile = (Resolve-Path -LiteralPath $PresetFile).Path
+}
+
+$HasFlashOverride     = $PSBoundParameters.ContainsKey('FlashAttention')
+$HasDeviceOverride    = $PSBoundParameters.ContainsKey('Device') -and [bool]$Device
+$HasFitOverride       = $PSBoundParameters.ContainsKey('FitTarget')
+$HasSpecTypeOverride  = $PSBoundParameters.ContainsKey('SpecType')
+$HasSpecMatchOverride = $PSBoundParameters.ContainsKey('SpecNgramMatch')
+$HasSpecMinOverride   = $PSBoundParameters.ContainsKey('SpecNgramMin')
+$HasSpecMaxOverride   = $PSBoundParameters.ContainsKey('SpecNgramMax')
 
 # ------------------------------------------------------------
 # 7. EFFECTIVE CONFIGURATION
@@ -179,15 +227,52 @@ $ContextInfo = if ($Context -gt 0) {
 }
 
 $FlashInfo = if ($HasPreset) {
-    "Controlled by models.ini"
+    if ($HasFlashOverride) { "$FlashAttention (CLI override)" } else { "Controlled by models.ini" }
 } else {
     $FlashAttention
 }
 
+$DeviceInfo = if ($HasPreset) {
+    if ($HasDeviceOverride) { "$Device (CLI override)" } else { "Controlled by models.ini" }
+} elseif ($Device) {
+    $Device
+} else {
+    "auto"
+}
+
 $FitInfo = if ($HasPreset) {
-    "Controlled by models.ini"
+    if ($HasFitOverride) { "$FitTarget MiB (CLI override)" } else { "Controlled by models.ini" }
 } else {
     "$FitTarget MiB"
+}
+
+$SpecSummary = if ($SpecType -eq "none") {
+    "none"
+} else {
+    "$SpecType (match=$SpecNgramMatch, min=$SpecNgramMin, max=$SpecNgramMax)"
+}
+
+$SpecParamOverrides = [System.Collections.Generic.List[string]]::new()
+if ($SpecType -ne "none") {
+    if ($HasSpecMatchOverride) { $SpecParamOverrides.Add("n-match=$SpecNgramMatch") }
+    if ($HasSpecMinOverride)   { $SpecParamOverrides.Add("n-min=$SpecNgramMin") }
+    if ($HasSpecMaxOverride)   { $SpecParamOverrides.Add("n-max=$SpecNgramMax") }
+}
+
+$SpecInfo = if ($HasPreset) {
+    if ($HasSpecTypeOverride) {
+        if ($SpecParamOverrides.Count -gt 0) {
+            "$SpecType ($($SpecParamOverrides -join ', ')) (CLI override)"
+        } else {
+            "$SpecType (CLI override)"
+        }
+    } elseif ($SpecParamOverrides.Count -gt 0) {
+        "Controlled by models.ini (CLI override: $($SpecParamOverrides -join ', '))"
+    } else {
+        "Controlled by models.ini"
+    }
+} else {
+    $SpecSummary
 }
 
 # ------------------------------------------------------------
@@ -208,8 +293,8 @@ Write-Host "  Executable : $Executable"
 Write-Host "`n[ HARDWARE ]" -ForegroundColor Yellow
 Write-Host "  Backend    : $BackendName"
 
-foreach ($Device in $Devices) {
-    Write-Host "  Device     : $Device"
+foreach ($DeviceItem in $Devices) {
+    Write-Host "  Device     : $DeviceItem"
 }
 
 foreach ($Gpu in $GpuInfo) {
@@ -224,7 +309,9 @@ Write-Host "  Threads    : $Threads"
 Write-Host "  RAM Cache  : $CacheRam MiB per model"
 Write-Host "  Idle Sleep : $IdleSeconds seconds"
 Write-Host "  Flash Attn : $FlashInfo"
+Write-Host "  Device     : $DeviceInfo"
 Write-Host "  Fit Target : $FitInfo"
+Write-Host "  Speculative: $SpecInfo"
 Write-Host "  Presets    : $(if ($HasPreset) { $PresetFile } else { 'Not configured' })"
 
 Write-Host "`n[ MODEL INVENTORY ]" -ForegroundColor Yellow
@@ -232,7 +319,15 @@ Write-Host "  Models     : $($Models.Count)"
 Write-Host "  MMProj     : $($Mmprojs.Count)"
 
 foreach ($Model in $Models) {
-    $SizeGB = [math]::Round($Model.Length / 1GB, 2)
+    $TotalBytes = if ($Model.Name -match '^(.*)-\d{5}-of-(\d{5})\.gguf$') {
+        $Prefix = [regex]::Escape($Matches[1])
+        $TotalShards = [regex]::Escape($Matches[2])
+        $ShardPattern = "^${Prefix}-\d{5}-of-${TotalShards}\.gguf$"
+        ($AllGguf | Where-Object { $_.DirectoryName -eq $Model.DirectoryName -and $_.Name -match $ShardPattern } | Measure-Object -Property Length -Sum).Sum
+    } else {
+        $Model.Length
+    }
+    $SizeGB = [math]::Round($TotalBytes / 1GB, 2)
     $RelativePath = $Model.FullName.Substring($ModelDir.Length).TrimStart('\')
     Write-Host ("  - {0,-48} {1,6} GB" -f $RelativePath, $SizeGB)
 }
@@ -247,6 +342,12 @@ Write-Host "  OpenAI API : $DisplayURL/v1"
 Write-Host "  Chat       : $DisplayURL/v1/chat/completions"
 Write-Host "  Models     : $DisplayURL/v1/models"
 Write-Host "  Embeddings : $DisplayURL/v1/embeddings"
+Write-Host "  Health     : $DisplayURL/health"
+Write-Host "  Props      : $DisplayURL/props?model=<id>"
+
+if ($ApiKey) {
+    Write-Host "  Security   : API key enabled" -ForegroundColor DarkGreen
+}
 
 if ($Lan) {
 
@@ -263,7 +364,9 @@ if ($Lan) {
         Write-Host "  LAN URL    : http://${IP}:$Port"
     }
 
-    Write-Host "  WARNING    : LAN enabled without API key." -ForegroundColor DarkYellow
+    if (-not $ApiKey) {
+        Write-Host "  WARNING    : LAN enabled without API key." -ForegroundColor DarkYellow
+    }
 }
 
 Write-Host "`n[ STATUS ] Starting router... Ctrl+C to stop." -ForegroundColor Green
@@ -283,15 +386,36 @@ $ArgsList = @(
     "--port", "$Port"
 )
 
+if ($ApiKey) {
+    $ArgsList += @("--api-key", $ApiKey)
+}
+
 if ($HasPreset) {
 
     $ArgsList += @(
         "--models-preset", $PresetFile
     )
 
-    # Explicit CLI context overrides per-model INI context.
+    # Explicit CLI arguments override per-model INI settings.
     if ($Context -gt 0) {
         $ArgsList += @("-c", "$Context")
+    }
+    if ($HasFlashOverride) {
+        $ArgsList += @("-fa", $FlashAttention)
+    }
+    if ($HasDeviceOverride) {
+        $ArgsList += @("-dev", $Device)
+    }
+    if ($HasFitOverride) {
+        $ArgsList += @("--fit-target", "$FitTarget")
+    }
+    if ($HasSpecTypeOverride) {
+        $ArgsList += @("--spec-type", $SpecType)
+    }
+    if ($SpecType -ne "none") {
+        if ($HasSpecMatchOverride) { $ArgsList += @("--spec-ngram-mod-n-match", "$SpecNgramMatch") }
+        if ($HasSpecMinOverride)   { $ArgsList += @("--spec-ngram-mod-n-min", "$SpecNgramMin") }
+        if ($HasSpecMaxOverride)   { $ArgsList += @("--spec-ngram-mod-n-max", "$SpecNgramMax") }
     }
 
 } else {
@@ -309,16 +433,40 @@ if ($HasPreset) {
         "--parallel", "1",
         "-c", "$EffectiveContext"
     )
+
+    if ($Device) {
+        $ArgsList += @("-dev", $Device)
+    }
+
+    if ($SpecType -eq "ngram-mod") {
+        $ArgsList += @(
+            "--spec-type", "ngram-mod",
+            "--spec-ngram-mod-n-match", "$SpecNgramMatch",
+            "--spec-ngram-mod-n-min", "$SpecNgramMin",
+            "--spec-ngram-mod-n-max", "$SpecNgramMax"
+        )
+    }
 }
 
 # ------------------------------------------------------------
 # 10. START SERVER
 # ------------------------------------------------------------
 
-Write-Host "Command: llama-server $($ArgsList -join ' ')" -ForegroundColor DarkGray
+$DisplayArgs = if ($ApiKey) {
+    $Idx = [array]::IndexOf($ArgsList, "--api-key")
+    $Copy = $ArgsList.Clone()
+    if ($Idx -ge 0 -and ($Idx + 1) -lt $Copy.Count) {
+        $Copy[$Idx + 1] = "***"
+    }
+    $Copy
+} else {
+    $ArgsList
+}
+
+Write-Host "Command: llama-server $($DisplayArgs -join ' ')" -ForegroundColor DarkGray
 Write-Host ""
 
-& llama-server @ArgsList
+& $Executable @ArgsList
 
 $ExitCode = $LASTEXITCODE
 

@@ -17,8 +17,23 @@ MODELS_MAX=1
 IDLE_SECONDS=300
 CACHE_RAM=2048
 FLASH_ATTENTION="auto"
+DEVICE=""
 FIT_TARGET=512
+SPEC_TYPE="ngram-mod"
+SPEC_NGRAM_MATCH=16
+SPEC_NGRAM_MIN=16
+SPEC_NGRAM_MAX=32
+API_KEY=""
 LAN=0
+
+HAS_PRESET_ARG=0
+HAS_FLASH_OVERRIDE=0
+HAS_DEVICE_OVERRIDE=0
+HAS_FIT_OVERRIDE=0
+HAS_SPEC_TYPE_OVERRIDE=0
+HAS_SPEC_MATCH_OVERRIDE=0
+HAS_SPEC_MIN_OVERRIDE=0
+HAS_SPEC_MAX_OVERRIDE=0
 
 usage() {
     cat <<EOF
@@ -34,7 +49,13 @@ Options:
   --idle-seconds N        Idle unload timeout in seconds; -1 disables (default: 300)
   --cache-ram N           RAM prompt cache in MiB per model (default: 2048)
   --flash-attention MODE  Flash attention: auto, on, or off (default: auto)
+  --device DEV            Device(s) to offload to when no preset (e.g. Vulkan1)
   --fit-target N          VRAM fit margin in MiB when no preset (default: 512)
+  --spec-type TYPE        Speculative decoding: ngram-mod or none (default: ngram-mod)
+  --spec-ngram-match N    ngram-mod lookup length when no preset (default: 16)
+  --spec-ngram-min N      ngram-mod min draft tokens when no preset (default: 16)
+  --spec-ngram-max N      ngram-mod max draft tokens when no preset (default: 32)
+  --api-key KEY           Optional API key for server authentication
   --lan                   Bind to 0.0.0.0 and display LAN URLs
   -h, --help              Show this help message
 EOF
@@ -50,15 +71,21 @@ require_arg() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model-dir)       require_arg $# "$1"; MODEL_DIR="$2"; shift 2 ;;
-        --preset-file)     require_arg $# "$1"; PRESET_FILE="$2"; shift 2 ;;
+        --preset-file)     require_arg $# "$1"; PRESET_FILE="$2"; HAS_PRESET_ARG=1; shift 2 ;;
         --port)            require_arg $# "$1"; PORT="$2"; shift 2 ;;
         --context)         require_arg $# "$1"; CONTEXT="$2"; shift 2 ;;
         --threads)         require_arg $# "$1"; THREADS="$2"; shift 2 ;;
         --models-max)      require_arg $# "$1"; MODELS_MAX="$2"; shift 2 ;;
         --idle-seconds)    require_arg $# "$1"; IDLE_SECONDS="$2"; shift 2 ;;
         --cache-ram)       require_arg $# "$1"; CACHE_RAM="$2"; shift 2 ;;
-        --flash-attention) require_arg $# "$1"; FLASH_ATTENTION="$2"; shift 2 ;;
-        --fit-target)      require_arg $# "$1"; FIT_TARGET="$2"; shift 2 ;;
+        --flash-attention) require_arg $# "$1"; FLASH_ATTENTION="$2"; HAS_FLASH_OVERRIDE=1; shift 2 ;;
+        --device)          require_arg $# "$1"; DEVICE="$2"; HAS_DEVICE_OVERRIDE=1; shift 2 ;;
+        --fit-target)      require_arg $# "$1"; FIT_TARGET="$2"; HAS_FIT_OVERRIDE=1; shift 2 ;;
+        --spec-type)       require_arg $# "$1"; SPEC_TYPE="$2"; HAS_SPEC_TYPE_OVERRIDE=1; shift 2 ;;
+        --spec-ngram-match) require_arg $# "$1"; SPEC_NGRAM_MATCH="$2"; HAS_SPEC_MATCH_OVERRIDE=1; shift 2 ;;
+        --spec-ngram-min)  require_arg $# "$1"; SPEC_NGRAM_MIN="$2"; HAS_SPEC_MIN_OVERRIDE=1; shift 2 ;;
+        --spec-ngram-max)  require_arg $# "$1"; SPEC_NGRAM_MAX="$2"; HAS_SPEC_MAX_OVERRIDE=1; shift 2 ;;
+        --api-key)         require_arg $# "$1"; API_KEY="$2"; shift 2 ;;
         --lan)             LAN=1; shift ;;
         -h|--help)         usage; exit 0 ;;
         *)                 echo "Error: Unknown option '$1'" >&2; usage; exit 1 ;;
@@ -75,12 +102,21 @@ DISPLAY_URL="http://127.0.0.1:${PORT}"
 # 1. VALIDATION
 # ------------------------------------------------------------
 
+DEVICE="$(echo "$DEVICE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+API_KEY="$(echo "$API_KEY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
 if [[ ! -d "$MODEL_DIR" ]]; then
     echo "Error: Model directory not found: $MODEL_DIR" >&2
     exit 1
 fi
+MODEL_DIR="$(cd "$MODEL_DIR" && pwd)"
 MODEL_DIR="${MODEL_DIR%/}"
 [[ -z "$MODEL_DIR" ]] && MODEL_DIR="/"
+
+if [[ "$HAS_PRESET_ARG" -eq 1 && ! -f "$PRESET_FILE" ]]; then
+    echo "Error: Preset file not found: $PRESET_FILE" >&2
+    exit 1
+fi
 
 if [[ ! "$MODELS_MAX" =~ ^[0-9]+$ ]] || [[ "$MODELS_MAX" -lt 1 ]]; then
     echo "Error: ModelsMax must be >= 1." >&2
@@ -114,6 +150,22 @@ case "$FLASH_ATTENTION" in
     auto|on|off) ;;
     *) echo "Error: FlashAttention must be 'auto', 'on', or 'off'." >&2; exit 1 ;;
 esac
+case "$SPEC_TYPE" in
+    none|ngram-mod) ;;
+    *) echo "Error: SpecType must be 'none' or 'ngram-mod'." >&2; exit 1 ;;
+esac
+if [[ ! "$SPEC_NGRAM_MATCH" =~ ^[0-9]+$ ]] || [[ "$SPEC_NGRAM_MATCH" -lt 1 ]]; then
+    echo "Error: SpecNgramMatch must be >= 1." >&2
+    exit 1
+fi
+if [[ ! "$SPEC_NGRAM_MIN" =~ ^[0-9]+$ ]] || [[ "$SPEC_NGRAM_MIN" -lt 1 ]]; then
+    echo "Error: SpecNgramMin must be >= 1." >&2
+    exit 1
+fi
+if [[ ! "$SPEC_NGRAM_MAX" =~ ^[0-9]+$ ]] || [[ "$SPEC_NGRAM_MAX" -lt "$SPEC_NGRAM_MIN" ]]; then
+    echo "Error: SpecNgramMax must be >= SpecNgramMin." >&2
+    exit 1
+fi
 
 SERVER_PATH="$(command -v llama-server || true)"
 if [[ -z "$SERVER_PATH" ]]; then
@@ -206,13 +258,15 @@ fi
 # 6. MODEL DISCOVERY
 # ------------------------------------------------------------
 
+ALL_GGUF=()
 MODELS=()
 MMPROJS=()
 while IFS= read -r f; do
+    ALL_GGUF+=("$f")
     base="$(basename "$f")"
     if [[ "$base" == *mmproj* ]]; then
         MMPROJS+=("$base")
-    elif [[ ! "$base" =~ [0-9]{5}-of-[0-9]{5} ]]; then
+    elif [[ ! "$base" =~ [0-9]{5}-of-[0-9]{5} ]] || [[ "$base" =~ 00001-of-[0-9]{5} ]]; then
         MODELS+=("$f")
     fi
 done < <(find "$MODEL_DIR" -type f -name "*.gguf" 2>/dev/null | sort)
@@ -234,13 +288,52 @@ else
     CONTEXT_INFO="8192 (fallback)"
 fi
 
+if [[ "$SPEC_TYPE" == "none" ]]; then
+    SPEC_SUMMARY="none"
+else
+    SPEC_SUMMARY="$SPEC_TYPE (match=$SPEC_NGRAM_MATCH, min=$SPEC_NGRAM_MIN, max=$SPEC_NGRAM_MAX)"
+fi
+
+SPEC_PARAM_OVERRIDES=()
+if [[ "$SPEC_TYPE" != "none" ]]; then
+    [[ "$HAS_SPEC_MATCH_OVERRIDE" -eq 1 ]] && SPEC_PARAM_OVERRIDES+=("n-match=$SPEC_NGRAM_MATCH")
+    [[ "$HAS_SPEC_MIN_OVERRIDE" -eq 1 ]]   && SPEC_PARAM_OVERRIDES+=("n-min=$SPEC_NGRAM_MIN")
+    [[ "$HAS_SPEC_MAX_OVERRIDE" -eq 1 ]]   && SPEC_PARAM_OVERRIDES+=("n-max=$SPEC_NGRAM_MAX")
+fi
+
 if [[ "$HAS_PRESET" -eq 1 ]]; then
-    FLASH_INFO="Controlled by models.ini"
-    FIT_INFO="Controlled by models.ini"
+    if [[ "$HAS_FLASH_OVERRIDE" -eq 1 ]]; then
+        FLASH_INFO="$FLASH_ATTENTION (CLI override)"
+    else
+        FLASH_INFO="Controlled by models.ini"
+    fi
+    if [[ "$HAS_DEVICE_OVERRIDE" -eq 1 && -n "$DEVICE" ]]; then
+        DEVICE_INFO="$DEVICE (CLI override)"
+    else
+        DEVICE_INFO="Controlled by models.ini"
+    fi
+    if [[ "$HAS_FIT_OVERRIDE" -eq 1 ]]; then
+        FIT_INFO="$FIT_TARGET MiB (CLI override)"
+    else
+        FIT_INFO="Controlled by models.ini"
+    fi
+    if [[ "$HAS_SPEC_TYPE_OVERRIDE" -eq 1 ]]; then
+        if [[ "${#SPEC_PARAM_OVERRIDES[@]}" -gt 0 ]]; then
+            SPEC_INFO="$SPEC_TYPE ($(IFS=', '; echo "${SPEC_PARAM_OVERRIDES[*]}")) (CLI override)"
+        else
+            SPEC_INFO="$SPEC_TYPE (CLI override)"
+        fi
+    elif [[ "${#SPEC_PARAM_OVERRIDES[@]}" -gt 0 ]]; then
+        SPEC_INFO="Controlled by models.ini (CLI override: $(IFS=', '; echo "${SPEC_PARAM_OVERRIDES[*]}"))"
+    else
+        SPEC_INFO="Controlled by models.ini"
+    fi
     PRESET_INFO="$PRESET_FILE"
 else
     FLASH_INFO="$FLASH_ATTENTION"
+    DEVICE_INFO="${DEVICE:-auto}"
     FIT_INFO="$FIT_TARGET MiB"
+    SPEC_INFO="$SPEC_SUMMARY"
     PRESET_INFO="Not configured"
 fi
 
@@ -283,7 +376,9 @@ echo "  Threads    : $THREADS"
 echo "  RAM Cache  : $CACHE_RAM MiB per model"
 echo "  Idle Sleep : $IDLE_SECONDS seconds"
 echo "  Flash Attn : $FLASH_INFO"
+echo "  Device     : $DEVICE_INFO"
 echo "  Fit Target : $FIT_INFO"
+echo "  Speculative: $SPEC_INFO"
 echo "  Presets    : $PRESET_INFO"
 
 echo -e "\n${YELLOW}[ MODEL INVENTORY ]${NC}"
@@ -291,7 +386,21 @@ echo "  Models     : ${#MODELS[@]}"
 echo "  MMProj     : ${#MMPROJS[@]}"
 
 for m in "${MODELS[@]+"${MODELS[@]}"}"; do
-    bytes="$(wc -c < "$m" | tr -d '[:space:]')"
+    m_base="$(basename "$m")"
+    m_dir="$(dirname "$m")"
+    if [[ "$m_base" =~ ^(.*)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]]; then
+        s_prefix="${BASH_REMATCH[1]}"
+        s_total="${BASH_REMATCH[2]}"
+        bytes=0
+        for g in "${ALL_GGUF[@]}"; do
+            if [[ "$(dirname "$g")" == "$m_dir" && "$(basename "$g")" =~ ^"${s_prefix}"-[0-9]{5}-of-"${s_total}"\.gguf$ ]]; then
+                sb="$(wc -c < "$g" | tr -d '[:space:]')"
+                bytes=$((bytes + sb))
+            fi
+        done
+    else
+        bytes="$(wc -c < "$m" | tr -d '[:space:]')"
+    fi
     size_gb="$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1073741824 }')"
     rel_path="${m#"$MODEL_DIR"/}"
     printf "  - %-48s %6s GB\n" "$rel_path" "$size_gb"
@@ -307,6 +416,12 @@ echo "  OpenAI API : $DISPLAY_URL/v1"
 echo "  Chat       : $DISPLAY_URL/v1/chat/completions"
 echo "  Models     : $DISPLAY_URL/v1/models"
 echo "  Embeddings : $DISPLAY_URL/v1/embeddings"
+echo "  Health     : $DISPLAY_URL/health"
+echo "  Props      : $DISPLAY_URL/props?model=<id>"
+
+if [[ -n "$API_KEY" ]]; then
+    echo -e "  ${GREEN}Security   : API key enabled${NC}"
+fi
 
 if [[ "$LAN" -eq 1 ]]; then
     LAN_IPS=()
@@ -334,7 +449,9 @@ if [[ "$LAN" -eq 1 ]]; then
         echo "  LAN URL    : http://${ip}:${PORT}"
     done
 
-    echo -e "  ${DARK_YELLOW}WARNING    : LAN enabled without API key.${NC}"
+    if [[ -z "$API_KEY" ]]; then
+        echo -e "  ${DARK_YELLOW}WARNING    : LAN enabled without API key.${NC}"
+    fi
 fi
 
 echo -e "\n${GREEN}[ STATUS ] Starting router... Ctrl+C to stop.${NC}"
@@ -354,10 +471,37 @@ ARGS=(
     "--port" "$PORT"
 )
 
+if [[ -n "$API_KEY" ]]; then
+    ARGS+=("--api-key" "$API_KEY")
+fi
+
 if [[ "$HAS_PRESET" -eq 1 ]]; then
     ARGS+=("--models-preset" "$PRESET_FILE")
     if [[ "$CONTEXT" -gt 0 ]]; then
         ARGS+=("-c" "$CONTEXT")
+    fi
+    if [[ "$HAS_FLASH_OVERRIDE" -eq 1 ]]; then
+        ARGS+=("-fa" "$FLASH_ATTENTION")
+    fi
+    if [[ "$HAS_DEVICE_OVERRIDE" -eq 1 && -n "$DEVICE" ]]; then
+        ARGS+=("-dev" "$DEVICE")
+    fi
+    if [[ "$HAS_FIT_OVERRIDE" -eq 1 ]]; then
+        ARGS+=("--fit-target" "$FIT_TARGET")
+    fi
+    if [[ "$HAS_SPEC_TYPE_OVERRIDE" -eq 1 ]]; then
+        ARGS+=("--spec-type" "$SPEC_TYPE")
+    fi
+    if [[ "$SPEC_TYPE" != "none" ]]; then
+        if [[ "$HAS_SPEC_MATCH_OVERRIDE" -eq 1 ]]; then
+            ARGS+=("--spec-ngram-mod-n-match" "$SPEC_NGRAM_MATCH")
+        fi
+        if [[ "$HAS_SPEC_MIN_OVERRIDE" -eq 1 ]]; then
+            ARGS+=("--spec-ngram-mod-n-min" "$SPEC_NGRAM_MIN")
+        fi
+        if [[ "$HAS_SPEC_MAX_OVERRIDE" -eq 1 ]]; then
+            ARGS+=("--spec-ngram-mod-n-max" "$SPEC_NGRAM_MAX")
+        fi
     fi
 else
     EFFECTIVE_CONTEXT=8192
@@ -375,12 +519,37 @@ else
         "--parallel" "1"
         "-c" "$EFFECTIVE_CONTEXT"
     )
+    if [[ -n "$DEVICE" ]]; then
+        ARGS+=("-dev" "$DEVICE")
+    fi
+    if [[ "$SPEC_TYPE" == "ngram-mod" ]]; then
+        ARGS+=(
+            "--spec-type" "ngram-mod"
+            "--spec-ngram-mod-n-match" "$SPEC_NGRAM_MATCH"
+            "--spec-ngram-mod-n-min" "$SPEC_NGRAM_MIN"
+            "--spec-ngram-mod-n-max" "$SPEC_NGRAM_MAX"
+        )
+    fi
 fi
 
 # ------------------------------------------------------------
 # 10. START SERVER
 # ------------------------------------------------------------
 
-echo -e "${DARK_GRAY}Command: llama-server ${ARGS[*]}${NC}\n"
+DISPLAY_ARGS=()
+skip_next=0
+for arg in "${ARGS[@]}"; do
+    if [[ "$skip_next" -eq 1 ]]; then
+        DISPLAY_ARGS+=("***")
+        skip_next=0
+    elif [[ "$arg" == "--api-key" ]]; then
+        DISPLAY_ARGS+=("$arg")
+        skip_next=1
+    else
+        DISPLAY_ARGS+=("$arg")
+    fi
+done
+
+echo -e "${DARK_GRAY}Command: llama-server ${DISPLAY_ARGS[*]}${NC}\n"
 
 exec "$SERVER_PATH" "${ARGS[@]}"
